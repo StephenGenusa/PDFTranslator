@@ -17,7 +17,9 @@ from .orchestrator import (
     parse_page_spec,
 )
 from .render import DEFAULT_SIZE_FIDELITY
-from .translate import Translator
+from .translate import BudgetExceededError, Translator
+
+DEFAULT_MODEL = "openrouter/google/gemini-2.5-flash"
 
 app = typer.Typer(add_completion=False, help="Layout-preserving PDF translator.")
 
@@ -31,9 +33,10 @@ def main(
     output_file: Path = typer.Option(..., "--output", "-o", help="Destination PDF."),
     target_lang: str = typer.Option("English", "--target", "-t", help="Target language."),
     model: str = typer.Option(
-        "openrouter/google/gemini-2.5-flash-lite", "--model", "-m",
+        DEFAULT_MODEL, "--model", "-m",
         help=(
             "LiteLLM model string. Examples: "
+            "'openrouter/google/gemini-2.5-flash', "
             "'openrouter/google/gemini-2.5-flash-lite', "
             "'anthropic/claude-haiku-4-5-20251001', "
             "'ollama/llama3', "
@@ -106,6 +109,16 @@ def main(
         help="Attempts per API call before giving up on a page, and retries of "
              "a batch that parses incompletely.",
     ),
+    max_cost: Optional[float] = typer.Option(
+        None, "--max-cost",
+        help="Hard spend cap in USD; stops making further API calls once "
+             "reported spend reaches this amount (completed pages remain cached).",
+    ),
+    thinking: bool = typer.Option(
+        False, "--thinking/--no-thinking",
+        help="Enable model reasoning/thinking tokens on OpenRouter models "
+             "(disabled by default to keep translation fast and inexpensive).",
+    ),
     verbose: bool = typer.Option(False, "--verbose", "-v", help="Debug logging."),
 ) -> None:
     logging.basicConfig(
@@ -143,6 +156,9 @@ def main(
     if request_pause < 0:
         typer.secho("--request-pause cannot be negative", fg="red")
         raise typer.Exit(1)
+    if max_cost is not None and max_cost <= 0:
+        typer.secho("--max-cost must be positive", fg="red")
+        raise typer.Exit(1)
 
     translator = Translator(
         model=model,
@@ -155,6 +171,8 @@ def main(
         request_pause=request_pause,
         max_tokens=max_tokens,
         max_attempts=max_attempts,
+        disable_thinking=not thinking,
+        max_cost=max_cost,
     )
     orchestrator = Orchestrator(
         translator,
@@ -164,7 +182,7 @@ def main(
     )
     try:
         orchestrator.run(input_file, output_file, pages, password=password)
-    except (PageRangeError, EncryptedPdfError) as exc:
+    except (PageRangeError, EncryptedPdfError, BudgetExceededError) as exc:
         typer.secho(str(exc), fg="red")
         raise typer.Exit(1)
     finally:

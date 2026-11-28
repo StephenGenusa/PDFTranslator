@@ -18,11 +18,26 @@ logger = logging.getLogger(__name__)
 
 # Registered (page-scoped) font names we use when calling insert_text.
 SANS = "ptsans"
+SANS_BOLD = "ptsans-b"
+SANS_ITALIC = "ptsans-i"
+SANS_BOLD_ITALIC = "ptsans-bi"
 SERIF = "ptserif"
+SERIF_BOLD = "ptserif-b"
+SERIF_ITALIC = "ptserif-i"
+SERIF_BOLD_ITALIC = "ptserif-bi"
 CJK = "ptcjk"
 
 _SANS_FILE = "NotoSans-Regular.ttf"
 _SERIF_FILE = "NotoSerif-Regular.ttf"
+
+_OPTIONAL_FACES: tuple[tuple[str, str], ...] = (
+    (SANS_BOLD, "NotoSans-Bold.ttf"),
+    (SANS_ITALIC, "NotoSans-Italic.ttf"),
+    (SANS_BOLD_ITALIC, "NotoSans-BoldItalic.ttf"),
+    (SERIF_BOLD, "NotoSerif-Bold.ttf"),
+    (SERIF_ITALIC, "NotoSerif-Italic.ttf"),
+    (SERIF_BOLD_ITALIC, "NotoSerif-BoldItalic.ttf"),
+)
 
 
 # Fonts ship inside the package (see pyproject's wheel config) so they resolve
@@ -41,6 +56,11 @@ def _find_font(filename: str) -> Path:
     )
 
 
+def _find_optional_font(filename: str) -> Path | None:
+    path = _DATA_DIR / filename
+    return path if path.is_file() else None
+
+
 class FontBook:
     """Holds the font files and provides accurate text measurement.
 
@@ -54,35 +74,85 @@ class FontBook:
         self.serif_path = _find_font(_SERIF_FILE)
         self._sans = pymupdf.Font(fontfile=str(self.sans_path))
         self._serif = pymupdf.Font(fontfile=str(self.serif_path))
+
+        self._paths: dict[str, Path] = {
+            SANS: self.sans_path,
+            SERIF: self.serif_path,
+        }
+        self._fonts: dict[str, pymupdf.Font] = {
+            SANS: self._sans,
+            SERIF: self._serif,
+        }
+        for name, filename in _OPTIONAL_FACES:
+            path = _find_optional_font(filename)
+            if path is not None:
+                self._paths[name] = path
+                self._fonts[name] = pymupdf.Font(fontfile=str(path))
+
         try:
             self._cjk: pymupdf.Font | None = pymupdf.Font("cjk")
         except Exception:  # noqa: BLE001 - fallback unavailable on stripped builds
             self._cjk = None
         self._warned_missing: set[str] = set()
 
-    def register(self, page: pymupdf.Page, *, include_cjk: bool = False) -> None:
-        """Register faces on an output page."""
-        page.insert_font(fontname=SANS, fontfile=str(self.sans_path))
-        page.insert_font(fontname=SERIF, fontfile=str(self.serif_path))
+    def register(
+        self,
+        page: pymupdf.Page,
+        *,
+        used_fonts: set[str] | None = None,
+        include_cjk: bool = False,
+    ) -> None:
+        """Register required faces on an output page."""
+        names = used_fonts if used_fonts is not None else {SANS, SERIF}
+        for name in sorted(names):
+            if name == CJK:
+                include_cjk = True
+                continue
+            path = self._paths.get(name)
+            if path is not None:
+                page.insert_font(fontname=name, fontfile=str(path))
         if include_cjk and self._cjk is not None:
             page.insert_font(fontname=CJK, fontbuffer=self._cjk.buffer)
 
-    def name_for(self, serif: bool) -> str:
-        return SERIF if serif else SANS
+    def name_for(
+        self, serif: bool, bold: bool = False, italic: bool = False
+    ) -> str:
+        if serif:
+            if bold and italic and SERIF_BOLD_ITALIC in self._fonts:
+                return SERIF_BOLD_ITALIC
+            if bold and SERIF_BOLD in self._fonts:
+                return SERIF_BOLD
+            if italic and SERIF_ITALIC in self._fonts:
+                return SERIF_ITALIC
+            return SERIF
+        if bold and italic and SANS_BOLD_ITALIC in self._fonts:
+            return SANS_BOLD_ITALIC
+        if bold and SANS_BOLD in self._fonts:
+            return SANS_BOLD
+        if italic and SANS_ITALIC in self._fonts:
+            return SANS_ITALIC
+        return SANS
 
-    def face_for(self, text: str, serif: bool) -> str:
+    def face_for(
+        self,
+        text: str,
+        serif: bool,
+        bold: bool = False,
+        italic: bool = False,
+    ) -> str:
         """Return the registered font name that best covers ``text``.
 
-        Uses Noto Sans/Serif by default; automatically falls back to PyMuPDF's
-        built-in CJK face when ``text`` contains characters missing from Noto
-        that the CJK face can render, avoiding silent tofu boxes.
+        Uses Noto Sans/Serif (with matching bold/italic weight) by default;
+        automatically falls back to PyMuPDF's built-in CJK face when ``text``
+        contains characters missing from Noto that the CJK face can render.
         """
-        primary = self._serif if serif else self._sans
+        chosen = self.name_for(serif, bold, italic)
+        primary = self._fonts[chosen]
         if self._cjk is not None and text:
             missing = [ch for ch in text if not ch.isspace() and not primary.has_glyph(ord(ch))]
             if missing and any(self._cjk.has_glyph(ord(ch)) for ch in missing):
                 return CJK
-        return SERIF if serif else SANS
+        return chosen
 
     def missing_glyphs(self, text: str, fontname: str) -> set[str]:
         """Return non-whitespace characters in ``text`` that ``fontname`` lacks."""
@@ -107,13 +177,18 @@ class FontBook:
     def _font_for_name(self, fontname: str) -> pymupdf.Font:
         if fontname == CJK and self._cjk is not None:
             return self._cjk
-        if fontname == SERIF:
-            return self._serif
-        return self._sans
+        return self._fonts.get(fontname, self._sans)
 
-    def measure(self, text: str, fontsize: float, serif: bool) -> float:
+    def measure(
+        self,
+        text: str,
+        fontsize: float,
+        serif: bool,
+        bold: bool = False,
+        italic: bool = False,
+    ) -> float:
         """Width of ``text`` in points at the given size, for the chosen face."""
         if not text:
             return 0.0
-        font = self._font_for_name(self.face_for(text, serif))
+        font = self._font_for_name(self.face_for(text, serif, bold, italic))
         return font.text_length(text, fontsize=fontsize)

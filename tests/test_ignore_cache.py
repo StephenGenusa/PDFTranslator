@@ -12,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 from pdftranslator import translate as translate_mod
-from pdftranslator.cli import app
+from pdftranslator.cli import DEFAULT_MODEL, app
 from pdftranslator.scanner import DocumentScanner
 from pdftranslator.translate import Translator
 
@@ -51,7 +51,7 @@ def provider(monkeypatch):
 
 def _seed(book, cache, page_index, value):
     """Put a known entry in the cache for one page of the book."""
-    t = Translator(model="openrouter/google/gemini-2.5-flash-lite",
+    t = Translator(model=DEFAULT_MODEL,
                    target_lang="English", cache_dir=str(cache))
     with pymupdf.open(book) as doc:
         content = DocumentScanner().extract(doc[page_index], page_index)
@@ -112,7 +112,7 @@ def test_ignore_cache_survey_does_not_report_pages_as_already_cached(
     cache = tmp_path / "cache"
     _seed(book, cache, 0, ["STALE ONE"])
     t = Translator(
-        model="openrouter/google/gemini-2.5-flash-lite",
+        model=DEFAULT_MODEL,
         target_lang="English",
         cache_dir=str(cache),
         ignore_cache=True,

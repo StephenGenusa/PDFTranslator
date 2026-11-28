@@ -145,3 +145,38 @@ def test_size_fidelity_out_of_range_is_rejected(book, tmp_path, provider, value)
 def test_size_fidelity_is_documented_in_help():
     result = runner.invoke(app, ["--help"])
     assert "--size-fidelity" in result.output
+
+
+def test_openrouter_thinking_is_disabled_by_default(book, tmp_path, provider):
+    calls, _ = provider
+    _run(book, tmp_path, "--max-attempts", "1")
+    assert calls[0].get("extra_body") == {"reasoning": {"enabled": False}}
+
+
+def test_thinking_flag_reenables_reasoning(book, tmp_path, provider):
+    calls, _ = provider
+    _run(book, tmp_path, "--thinking", "--max-attempts", "1")
+    assert "extra_body" not in calls[0]
+
+
+def test_max_cost_stops_run_once_budget_is_reached(tmp_path, monkeypatch):
+    src = tmp_path / "in.pdf"
+    with pymupdf.open() as doc:
+        for i in range(4):
+            page = doc.new_page()
+            page.insert_text((72, 144), f"Puslapis numeris {i + 1} tekstas", fontsize=12)
+        doc.save(src)
+
+    calls = 0
+
+    def costly(**kwargs):
+        nonlocal calls
+        calls += 1
+        msg = type("Message", (), {"content": '{"0": "Translated page line", "1": "s"}'})()
+        choice = type("Choice", (), {"message": msg, "finish_reason": "stop"})()
+        return type("R", (), {"choices": [choice], "_hidden_params": {"response_cost": 0.60}})()
+
+    monkeypatch.setattr(translate_mod.litellm, "completion", costly)
+    result = _run(src, tmp_path, "--concurrency", "1", "--max-cost", "1.0")
+    assert result.exit_code != 0
+    assert calls == 2, f"expected stop after 2 calls ($1.20 >= $1.00), got {calls}"

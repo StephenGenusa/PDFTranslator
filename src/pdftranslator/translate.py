@@ -62,6 +62,10 @@ class TranslationError(RuntimeError):
     pass
 
 
+class BudgetExceededError(TranslationError):
+    """Raised when accumulated API spend reaches the configured --max-cost."""
+
+
 class Translator:
     def __init__(
         self,
@@ -76,8 +80,10 @@ class Translator:
         request_pause: float = 0.0,
         ignore_cache: bool = False,
         max_concurrency: int = 1,
+        disable_thinking: bool = True,
+        max_cost: float | None = None,
     ) -> None:
-        self.litellm_model = model  # full litellm model string, e.g. "openrouter/google/gemini-2.5-flash-lite"
+        self.litellm_model = model  # full litellm model string, e.g. "openrouter/google/gemini-2.5-flash"
         self.target_lang = target_lang
         self.api_key = api_key
         self.api_base = api_base
@@ -87,6 +93,8 @@ class Translator:
         # Skip *reading* the cache; results are still written, so only the pages
         # actually processed are refreshed and the rest of the book is untouched.
         self.ignore_cache = ignore_cache
+        self.disable_thinking = disable_thinking
+        self.max_cost = max_cost
         self._cache = Cache(cache_dir)
         # Shared by every worker: a rate-limit notice holds all of them.
         self.gate = RateLimitGate(max_concurrency)
@@ -247,6 +255,8 @@ class Translator:
                         {"role": "user", "content": user},
                     ]
                 )
+            except BudgetExceededError:
+                raise
             except TranslationError as exc:
                 logger.error("Batch translation unavailable: %s", exc)
                 return best[:n], True
@@ -310,9 +320,22 @@ class Translator:
                 ]
             )
             return _clean_single(raw) or None
+        except BudgetExceededError:
+            raise
         except (TranslationError, Exception) as exc:  # noqa: BLE001
             logger.debug("Per-line translation failed (%s)", exc)
             return None
+
+    def _check_budget(self) -> None:
+        if self.max_cost is None:
+            return
+        with self._stats_lock:
+            spent = self.stats["cost_usd"]
+        if spent >= self.max_cost:
+            raise BudgetExceededError(
+                f"Spend limit reached (${spent:.4f} >= ${self.max_cost:.2f}); "
+                "stopping further API calls. Completed pages are cached."
+            )
 
     def _complete(self, messages: list[dict]) -> str:
         """Call the model, retrying transient provider errors.
@@ -326,6 +349,8 @@ class Translator:
             max_tokens=self.max_tokens,
             temperature=0.2,
         )
+        if self.disable_thinking and self.litellm_model.startswith("openrouter/"):
+            kwargs["extra_body"] = {"reasoning": {"enabled": False}}
         if self.api_key:
             kwargs["api_key"] = self.api_key
         if self.api_base:
@@ -333,11 +358,13 @@ class Translator:
 
         last_error: Exception | None = None
         for attempt in range(self.max_attempts):
+            self._check_budget()
             self._bump("api_calls")
             if self.request_pause:
                 time.sleep(self.request_pause)
             try:
                 with self.gate.slot():
+                    self._check_budget()
                     response = litellm.completion(**kwargs)
                 self.gate.record_success()
                 self._record_usage(response)
@@ -352,6 +379,8 @@ class Translator:
                         "document.", self.max_tokens,
                     )
                 return response.choices[0].message.content or ""
+            except BudgetExceededError:
+                raise
             except litellm.RateLimitError as exc:
                 # Not a transient error: the provider told us to wait. Hold
                 # every worker for as long as it asked.

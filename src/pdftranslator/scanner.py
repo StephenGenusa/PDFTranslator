@@ -20,6 +20,7 @@ from .models import BBox, Line, PageContent, Span
 logger = logging.getLogger(__name__)
 
 # Span flag bits (PyMuPDF).
+_FLAG_ITALIC = 1 << 1
 _FLAG_SERIF = 1 << 2
 _FLAG_BOLD = 1 << 4
 
@@ -161,7 +162,8 @@ class DocumentScanner:
             right_x=bbox[2],
             size=dominant.size,
             serif=self._is_serif(dominant),
-            bold=bool(dominant.flags & _FLAG_BOLD),
+            bold=self._is_bold(dominant),
+            italic=self._is_italic(dominant),
             color=dominant.color,
             align="left",  # refined later once the text column is known
             block_index=block_index,
@@ -232,7 +234,8 @@ class DocumentScanner:
             right_x=bbox[2],
             size=dominant.size,
             serif=self._is_serif(dominant),
-            bold=bool(dominant.flags & _FLAG_BOLD),
+            bold=self._is_bold(dominant),
+            italic=self._is_italic(dominant),
             color=dominant.color,
             align="left",
             block_index=group[0].block_index,
@@ -247,6 +250,8 @@ class DocumentScanner:
         Matches each line against the nearest horizontally overlapping open
         block (not just the single most recent line globally), so multi-column
         paragraphs stay intact rather than fracturing into one-line blocks.
+        Starts a new block at paragraph boundaries: bold transitions, first-line
+        indents, or after a visibly short paragraph-ending line.
         """
         if not lines:
             return []
@@ -262,6 +267,8 @@ class DocumentScanner:
                     continue
                 if abs(line.size - previous.size) >= _BLOCK_SIZE_TOL:
                     continue
+                if line.bold != previous.bold:
+                    continue
                 if gap > _BLOCK_GAP_FACTOR * max(line.size, previous.size):
                     continue
                 overlap = (
@@ -269,6 +276,8 @@ class DocumentScanner:
                     - max(line.left_x, previous.left_x)
                 )
                 if overlap <= 0:
+                    continue
+                if DocumentScanner._starts_new_paragraph(block, line):
                     continue
                 key = (gap, -overlap)
                 if best_key is None or key < best_key:
@@ -279,6 +288,48 @@ class DocumentScanner:
             else:
                 blocks.append([line])
         return blocks
+
+    @staticmethod
+    def _starts_new_paragraph(block: list[Line], line: Line) -> bool:
+        """Detect a paragraph break inside a visually contiguous column."""
+        previous = block[-1]
+        block_left = min(ln.left_x for ln in block)
+        block_right = max(ln.right_x for ln in block)
+        prev_mid = (previous.left_x + previous.right_x) / 2.0
+        line_mid = (line.left_x + line.right_x) / 2.0
+        is_centred_step = (
+            abs(line_mid - prev_mid) <= _CENTRE_TOL
+            and line.right_x < previous.right_x - _EDGE_TOL
+        )
+
+        # 1. First-line indent: steps rightward from the paragraph's left margin
+        #    while continuing near the right margin (not a centred line, and not
+        #    a hanging indent continuing a numbered footnote or bullet item).
+        indent = line.left_x - block_left
+        hanging_note = (
+            len(block) == 1
+            and bool(previous.text)
+            and (previous.text[0].isdigit() or previous.text[0] in "-•*▪◦–—")
+        )
+        if (
+            not is_centred_step
+            and not hanging_note
+            and indent >= max(6.0, 0.55 * line.size)
+            and abs(previous.left_x - block_left) <= _EDGE_TOL
+        ):
+            return True
+
+        # 2. Short paragraph-ending line: previous line ended well short of the
+        #    block's established right edge (at least one full-width line above).
+        if (
+            len(block) >= 2
+            and not is_centred_step
+            and (block_right - block_left) > 8.0 * previous.size
+            and previous.right_x < block_right - max(24.0, 3.0 * previous.size)
+        ):
+            return True
+
+        return False
 
     @staticmethod
     def _order_blocks(blocks: list[list[Line]]) -> list[list[Line]]:
@@ -372,6 +423,22 @@ class DocumentScanner:
         left_spread = statistics.pstdev([ln.left_x for ln in block])
         if left_spread <= _EDGE_TOL:
             return "left"
+
+        # A justified paragraph with a standard first-line indent has a single
+        # indented first line while lines 2..N share one crisp left edge. Check
+        # the body lines so it is never mistaken for a right-aligned block.
+        if len(block) >= 3:
+            body_left_spread = statistics.pstdev([ln.left_x for ln in block[1:]])
+            if body_left_spread <= _EDGE_TOL and block[0].left_x > block[1].left_x:
+                return "left"
+        elif len(block) == 2:
+            indent = block[0].left_x - block[1].left_x
+            if (
+                0 < indent <= max(36.0, block[0].size * 3.5)
+                and abs(block[1].left_x - text_left) <= _EDGE_TOL * 2
+            ):
+                return "left"
+
         right_spread = statistics.pstdev([ln.right_x for ln in block])
         if right_spread <= _EDGE_TOL and left_spread > _RAGGED_EDGE:
             return "right"
@@ -391,6 +458,20 @@ class DocumentScanner:
             return True
         low = span.font.lower()
         return "serif" in low or "times" in low or "georgia" in low or "roman" in low
+
+    @staticmethod
+    def _is_bold(span: Span) -> bool:
+        if span.flags & _FLAG_BOLD:
+            return True
+        low = span.font.lower()
+        return "bold" in low or "black" in low or "heavy" in low
+
+    @staticmethod
+    def _is_italic(span: Span) -> bool:
+        if span.flags & _FLAG_ITALIC:
+            return True
+        low = span.font.lower()
+        return "italic" in low or "oblique" in low or "slanted" in low
 
     def _is_frozen(self, text: str, bbox: BBox, page_h: float) -> bool:
         stripped = text.strip()

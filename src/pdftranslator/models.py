@@ -51,6 +51,7 @@ class Line:
     align: str  # 'left' | 'center' | 'right'
     block_index: int = 0  # source block; lines in a block share one shrink factor
     rotation: int = 0
+    italic: bool = False
     translated: Optional[str] = None
 
 

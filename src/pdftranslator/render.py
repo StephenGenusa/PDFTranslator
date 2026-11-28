@@ -22,10 +22,12 @@ its original position, so the page layout is preserved rather than re-typeset.
 from __future__ import annotations
 
 import logging
+import re
+import statistics
 
 import pymupdf
 
-from .fonts import CJK, FontBook
+from .fonts import FontBook
 from .models import BBox, Line, PageContent
 
 logger = logging.getLogger(__name__)
@@ -53,6 +55,10 @@ _MASK_PAD_X = 1.5  # points; cover OCR boxes that sit just inside the inked glyp
 _MASK_PAD_Y = 1.5
 _CONTRAST_MIN = 0.40  # min luminance gap to keep the original text colour
 _SAMPLE_ZOOM = 2.0  # render scale for background sampling
+
+# Leading list/bullet prefixes that indicate structured items rather than prose.
+# Intentionally excludes uppercase single-letter prefixes like "N. S." (initials).
+_LIST_ITEM_RE = re.compile(r"^\s*(?:[-•*▪◦–—]|(?:\(?\d{1,3}[.)]|[a-z][.)]))\s+")
 
 
 class PdfRenderer:
@@ -120,11 +126,14 @@ class PdfRenderer:
             if op.needs_opaque_mask:
                 page.draw_rect(op.mask, color=op.bg, fill=op.bg, width=0)
 
-        # Register fonts after apply_redactions so MuPDF resource cleanup cannot
-        # prune unreferenced font entries before text is stamped.
-        self._fonts.register(page, include_cjk=any(op.fontname == CJK for op in ops))
+        # Register only the fonts actually used on this page, AFTER redactions
+        # so MuPDF resource cleanup cannot prune unreferenced font entries.
+        used_fonts = {op.fontname for op in ops if op.text.strip()}
+        if used_fonts:
+            self._fonts.register(page, used_fonts=used_fonts)
         for op in ops:
-            self._draw(page, op)
+            if op.text.strip():
+                self._draw(page, op)
 
     # ----------------------------------------------------------- block sizing
     @staticmethod
@@ -193,7 +202,9 @@ class PdfRenderer:
         needs = []
         for line in block:
             text = self._text_of(line)
-            natural = self._fonts.measure(text, line.size, line.serif)
+            natural = self._fonts.measure(
+                text, line.size, line.serif, line.bold, line.italic
+            )
             if line.align == "left":
                 available = limit - line.left_x
             elif line.align == "right":
@@ -224,6 +235,274 @@ class PdfRenderer:
     def _text_of(line: Line) -> str:
         return line.translated if line.translated is not None else line.text
 
+    # --------------------------------------------------------- prose re-wrap
+    @staticmethod
+    def _is_prose_paragraph(block: list[Line]) -> bool:
+        """True when ``block`` is a genuine wrapped prose paragraph that should
+        be re-wrapped at one uniform font size rather than locked line-by-line.
+
+        Deliberately returns False for poetry/verse (ragged right edge), bullet
+        lists, headings, tables, mixed-style blocks, and synthetic single-word
+        test fixtures.
+        """
+        if len(block) < 2:
+            return False
+        if not all(ln.align == "left" for ln in block):
+            return False
+
+        # Uniform style & font size across the paragraph.
+        first = block[0]
+        if any(
+            ln.serif != first.serif
+            or ln.bold != first.bold
+            or ln.italic != first.italic
+            or abs(ln.size - first.size) > 0.5
+            for ln in block[1:]
+        ):
+            return False
+
+        # Guard against bullet/numbered lists and synthetic fixtures.
+        if any(_LIST_ITEM_RE.match(ln.text) for ln in block[1:]):
+            return False
+        if any(len(ln.text.split()) < 3 for ln in block[:-1]):
+            return False
+
+        body_left = min(ln.left_x for ln in block[1:])
+        right = max(ln.right_x for ln in block)
+        col_w = right - body_left
+        if col_w < 8.0 * first.size:
+            return False
+
+        # Non-first lines must share a consistent left edge (not an indented list/table).
+        if any(abs(ln.left_x - body_left) > 4.0 for ln in block[1:]):
+            return False
+
+        # Non-final source lines must actually fill out near the right margin
+        # (wrapped prose), not stop early like poetry/verse or TOC entries.
+        filled = sum(1 for ln in block[:-1] if ln.right_x >= right - 0.18 * col_w)
+        return filled >= 0.8 * (len(block) - 1)
+
+    @staticmethod
+    def _is_source_justified(block: list[Line]) -> bool:
+        """True when non-final source lines share a crisp right edge."""
+        non_final = block[:-1]
+        if not non_final:
+            return False
+        right = max(ln.right_x for ln in block)
+        if len(non_final) == 1:
+            return non_final[0].right_x >= right - 4.0
+        return statistics.pstdev([ln.right_x for ln in non_final]) <= 4.0
+
+    @staticmethod
+    def _join_paragraph(lines: list[str]) -> str:
+        """Join translated lines of a paragraph into one clean prose string."""
+        parts: list[str] = []
+        for raw in lines:
+            piece = raw.strip()
+            if not piece:
+                continue
+            if (
+                parts
+                and parts[-1].endswith("-")
+                and len(parts[-1]) >= 2
+                and parts[-1][-2].isalpha()
+                and piece[0].islower()
+            ):
+                parts[-1] = parts[-1][:-1] + piece
+            else:
+                parts.append(piece)
+        return " ".join(parts)
+
+    def _wrap_words(
+        self,
+        words: list[str],
+        slot_widths: list[float],
+        fontsize: float,
+        condense: float,
+        serif: bool,
+        bold: bool,
+        italic: bool,
+    ) -> list[str] | None:
+        """Greedy word wrap into ``len(slot_widths)`` slots, or None if it overflows."""
+        wrapped: list[str] = []
+        idx = 0
+        n_words = len(words)
+        for max_w in slot_widths:
+            if idx >= n_words:
+                break
+            line = words[idx]
+            idx += 1
+            if (
+                self._fonts.measure(line, fontsize, serif, bold, italic) * condense
+                > max_w
+            ):
+                return None
+            while idx < n_words:
+                cand = f"{line} {words[idx]}"
+                if (
+                    self._fonts.measure(cand, fontsize, serif, bold, italic) * condense
+                    <= max_w
+                ):
+                    line = cand
+                    idx += 1
+                else:
+                    break
+            wrapped.append(line)
+        return wrapped if idx == n_words else None
+
+    def _fit_prose_paragraph(
+        self,
+        text: str,
+        slot_widths: list[float],
+        source_size: float,
+        serif: bool,
+        bold: bool,
+        italic: bool,
+    ) -> tuple[list[str], float, float]:
+        """Find the largest uniform (fontsize, condense) that wraps ``text``
+        cleanly into ``slot_widths``."""
+        words = text.split()
+        if not words:
+            return [], source_size, 1.0
+
+        # Prefer full source font size with no or minimal horizontal condensing.
+        for condense in (1.0, 0.96, _CONDENSE_SOFT):
+            wrapped = self._wrap_words(
+                words, slot_widths, source_size, condense, serif, bold, italic
+            )
+            if wrapped is not None:
+                return wrapped, source_size, condense
+
+        # Otherwise binary-search the largest uniform font size at gentle
+        # condensing (_CONDENSE_SOFT) that fits all N lines cleanly.
+        condense = _CONDENSE_SOFT
+        lo, hi = MIN_FONT_SIZE, source_size
+        best_wrapped: list[str] | None = None
+        best_size = MIN_FONT_SIZE
+        for _ in range(18):
+            mid = (lo + hi) / 2.0
+            wrapped = self._wrap_words(
+                words, slot_widths, mid, condense, serif, bold, italic
+            )
+            if wrapped is not None:
+                best_wrapped = wrapped
+                best_size = mid
+                lo = mid
+            else:
+                hi = mid
+
+        if best_wrapped is not None:
+            return best_wrapped, best_size, condense
+
+        # Extreme fallback: force into the available slots at MIN_FONT_SIZE.
+        n = len(slot_widths)
+        chunk = max(1, (len(words) + n - 1) // n)
+        forced = [
+            " ".join(words[i : i + chunk])
+            for i in range(0, len(words), chunk)
+        ]
+        if len(forced) > n:
+            forced[n - 1] = " ".join(forced[n - 1 :])
+            forced = forced[:n]
+        return forced, MIN_FONT_SIZE, _CONDENSE_HARD
+
+    def _plan_prose_block(
+        self,
+        block: list[Line],
+        content: PageContent,
+        sampler: "_BackgroundSampler",
+        offset_x: float,
+        *,
+        all_blocks: list[list[Line]] | None = None,
+        image_rects: list[pymupdf.Rect] | None = None,
+        has_invisible_text: bool = False,
+    ) -> list["_LineOp"]:
+        """Plan a uniform, bounded, optionally justified prose paragraph."""
+        left_bound, right_bound = self._horizontal_bounds(block, content, all_blocks)
+        body_left = min(ln.left_x for ln in block[1:])
+        right = max(ln.right_x for ln in block)
+        # Keep the right edge crisp on justified blocks; borrow a sliver only if
+        # there is safe horizontal clearance.
+        justified = self._is_source_justified(block)
+        max_right = min(content.width - 1.0, right_bound)
+        target_right = right if justified else min(max_right, right + min(_MARGIN_BORROW, max(0.0, max_right - right)))
+
+        slot_lefts = [block[0].left_x] + [body_left] * (len(block) - 1)
+        slot_widths = [max(10.0, target_right - sx) for sx in slot_lefts]
+
+        first = block[0]
+        paragraph_text = self._join_paragraph([self._text_of(ln) for ln in block])
+        wrapped, fontsize, condense = self._fit_prose_paragraph(
+            paragraph_text,
+            slot_widths,
+            first.size,
+            first.serif,
+            first.bold,
+            first.italic,
+        )
+
+        ops: list[_LineOp] = []
+        n_wrapped = len(wrapped)
+        for i, line in enumerate(block):
+            bg = sampler.sample(line.bbox)
+            src_rect = pymupdf.Rect(line.bbox)
+            text_rect = pymupdf.Rect(
+                line.bbox[0] + offset_x,
+                line.bbox[1],
+                line.bbox[2] + offset_x,
+                line.bbox[3],
+            )
+            mask = pymupdf.Rect(
+                line.bbox[0] - _MASK_PAD_X + offset_x,
+                line.bbox[1] - _MASK_PAD_Y,
+                line.bbox[2] + _MASK_PAD_X + offset_x,
+                line.bbox[3] + _MASK_PAD_Y,
+            )
+            needs_opaque_mask = has_invisible_text or any(
+                img.intersects(src_rect) for img in (image_rects or ())
+            )
+
+            text = wrapped[i] if i < n_wrapped else ""
+            fontname = self._fonts.face_for(
+                text, line.serif, line.bold, line.italic
+            )
+            start_x = max(slot_lefts[i] + offset_x, offset_x + max(1.0, left_bound))
+            line_justify = justified and i < n_wrapped - 1 and len(text.split()) >= 2
+            line_target_w = (offset_x + target_right - start_x) if line_justify else 0.0
+
+            # Final safety clamp if forced fallback still exceeds max_right.
+            line_fontsize = fontsize
+            if text:
+                w = (
+                    self._fonts.measure(
+                        text, line_fontsize, line.serif, line.bold, line.italic
+                    )
+                    * condense
+                )
+                if start_x + w > offset_x + max_right:
+                    room = max(1.0, offset_x + max_right - start_x)
+                    line_fontsize = max(MIN_FONT_SIZE, line_fontsize * (room / w))
+                    line_justify = False
+                    line_target_w = 0.0
+
+            ops.append(_LineOp(
+                text=text,
+                point=pymupdf.Point(start_x, line.baseline_y),
+                fontsize=line_fontsize,
+                serif=line.serif,
+                bold=line.bold,
+                italic=line.italic,
+                fontname=fontname,
+                color=self._text_color(bg, line.color),
+                text_rect=text_rect,
+                mask=mask,
+                needs_opaque_mask=needs_opaque_mask,
+                bg=bg,
+                condense=condense,
+                justify_width=line_target_w,
+            ))
+        return ops
+
     # ------------------------------------------------------------------ lines
     def _plan_block(
         self,
@@ -236,6 +515,17 @@ class PdfRenderer:
         image_rects: list[pymupdf.Rect] | None = None,
         has_invisible_text: bool = False,
     ) -> list["_LineOp"]:
+        if self._is_prose_paragraph(block):
+            return self._plan_prose_block(
+                block,
+                content,
+                sampler,
+                offset_x,
+                all_blocks=all_blocks,
+                image_rects=image_rects,
+                has_invisible_text=has_invisible_text,
+            )
+
         left, right, _limit = self._block_extent(block, content, all_blocks)
         left_bound, right_bound = self._horizontal_bounds(block, content, all_blocks)
         needs = self._width_needs(block, content, all_blocks)
@@ -254,9 +544,16 @@ class PdfRenderer:
                 condense = _CONDENSE_HARD
                 line_scale = max(_LINE_FLOOR, need / _CONDENSE_HARD)
 
-            fontname = self._fonts.face_for(text, line.serif)
+            fontname = self._fonts.face_for(
+                text, line.serif, line.bold, line.italic
+            )
             fontsize = max(MIN_FONT_SIZE, line.size * line_scale)
-            width = self._fonts.measure(text, fontsize, line.serif) * condense
+            width = (
+                self._fonts.measure(
+                    text, fontsize, line.serif, line.bold, line.italic
+                )
+                * condense
+            )
 
             bg = sampler.sample(line.bbox)
             src_rect = pymupdf.Rect(line.bbox)
@@ -297,13 +594,20 @@ class PdfRenderer:
                 room = max(1.0, max_right - start_x)
                 shrink = room / width
                 fontsize = max(MIN_FONT_SIZE, fontsize * shrink)
-                width = self._fonts.measure(text, fontsize, line.serif) * condense
+                width = (
+                    self._fonts.measure(
+                        text, fontsize, line.serif, line.bold, line.italic
+                    )
+                    * condense
+                )
 
             ops.append(_LineOp(
                 text=text,
                 point=pymupdf.Point(start_x, line.baseline_y),
                 fontsize=fontsize,
                 serif=line.serif,
+                bold=line.bold,
+                italic=line.italic,
                 fontname=fontname,
                 color=self._text_color(bg, line.color),
                 text_rect=text_rect,
@@ -316,14 +620,57 @@ class PdfRenderer:
 
     def _draw(self, page: pymupdf.Page, op: "_LineOp") -> None:
         self._fonts.warn_missing_glyphs(op.text, op.fontname)
+        if op.justify_width > 0:
+            if self._draw_justified(page, op):
+                return
+        self._draw_run(page, op.point, op.text, op)
+
+    def _draw_justified(self, page: pymupdf.Page, op: "_LineOp") -> bool:
+        """Distribute extra inter-word space across a non-final justified line."""
+        words = op.text.split()
+        if len(words) < 2:
+            return False
+        word_widths = [
+            self._fonts.measure(w, op.fontsize, op.serif, op.bold, op.italic) * op.condense
+            for w in words
+        ]
+        natural_space = (
+            self._fonts.measure(" ", op.fontsize, op.serif, op.bold, op.italic) * op.condense
+        )
+        total_words_w = sum(word_widths)
+        gaps = len(words) - 1
+        natural_total = total_words_w + natural_space * gaps
+        extra = op.justify_width - natural_total
+        # Only justify when the line already fills most of the measure and extra
+        # spacing stays visually natural (avoid giant rivers of white space).
+        if extra <= 0.5 or natural_total < 0.65 * op.justify_width:
+            return False
+        gap_w = natural_space + extra / gaps
+        if gap_w > op.fontsize * 1.15:
+            return False
+
+        x = op.point.x
+        y = op.point.y
+        for word, ww in zip(words, word_widths):
+            self._draw_run(page, pymupdf.Point(x, y), word, op)
+            x += ww + gap_w
+        return True
+
+    def _draw_run(
+        self,
+        page: pymupdf.Page,
+        point: pymupdf.Point,
+        text: str,
+        op: "_LineOp",
+    ) -> None:
         morph = (
-            (op.point, pymupdf.Matrix(op.condense, 1.0))
+            (point, pymupdf.Matrix(op.condense, 1.0))
             if op.condense < 0.999 else None
         )
         try:
             page.insert_text(
-                op.point,
-                op.text,
+                point,
+                text,
                 fontname=op.fontname,
                 fontsize=op.fontsize,
                 color=op.color,
@@ -335,8 +682,8 @@ class PdfRenderer:
             if morph is not None:
                 try:
                     page.insert_text(
-                        op.point,
-                        op.text,
+                        point,
+                        text,
                         fontname=op.fontname,
                         fontsize=op.fontsize,
                         color=op.color,
@@ -344,7 +691,7 @@ class PdfRenderer:
                     return
                 except Exception:  # noqa: BLE001
                     pass
-            logger.warning("insert_text failed for %r: %s", op.text[:40], exc)
+            logger.warning("insert_text failed for %r: %s", text[:40], exc)
 
     # ------------------------------------------------------------------ colour
     @staticmethod
@@ -360,8 +707,9 @@ class _LineOp:
     """A resolved draw operation: where to redact/mask and what text to stamp."""
 
     __slots__ = (
-        "text", "point", "fontsize", "serif", "fontname", "color",
-        "text_rect", "mask", "needs_opaque_mask", "bg", "condense",
+        "text", "point", "fontsize", "serif", "bold", "italic", "fontname",
+        "color", "text_rect", "mask", "needs_opaque_mask", "bg", "condense",
+        "justify_width",
     )
 
     def __init__(
@@ -371,6 +719,8 @@ class _LineOp:
         point,
         fontsize,
         serif,
+        bold=False,
+        italic=False,
         fontname,
         color,
         text_rect,
@@ -378,11 +728,14 @@ class _LineOp:
         needs_opaque_mask,
         bg,
         condense=1.0,
+        justify_width=0.0,
     ) -> None:
         self.text = text
         self.point = point
         self.fontsize = fontsize
         self.serif = serif
+        self.bold = bold
+        self.italic = italic
         self.fontname = fontname
         self.color = color
         self.text_rect = text_rect
@@ -390,6 +743,7 @@ class _LineOp:
         self.needs_opaque_mask = needs_opaque_mask
         self.bg = bg
         self.condense = condense
+        self.justify_width = justify_width
 
 
 class _BackgroundSampler:

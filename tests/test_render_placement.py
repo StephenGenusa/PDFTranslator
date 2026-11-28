@@ -167,3 +167,102 @@ def test_insert_text_failure_logs_a_warning(renderer, caplog, monkeypatch):
         writer.close()
 
     assert any("insert_text failed" in rec.message for rec in caplog.records)
+
+
+def test_bold_and_italic_source_styles_render_with_matching_noto_faces(renderer):
+    """Bold, italic, and bold-italic lines must use the corresponding Noto variants."""
+    src_doc = pymupdf.open()
+    src = src_doc.new_page(width=360, height=240)
+    src.insert_text((30, 60), "Bold heading text", fontname="tibo", fontsize=12)
+    src.insert_text((30, 90), "Italic quote text", fontname="tiit", fontsize=12)
+    src.insert_text((30, 120), "Bold italic text", fontname="tibi", fontsize=12)
+
+    content = DocumentScanner().extract(src, 0)
+    assert len(content.lines) == 3
+    for ln, tr in zip(content.lines, ["Bold English", "Italic English", "BoldItalic English"]):
+        ln.translated = tr
+
+    writer = pymupdf.open()
+    renderer.render_page(writer, src, content, mirror=False)
+    fonts_by_text = {}
+    for b in writer[0].get_text("dict")["blocks"]:
+        for ln in b.get("lines", []):
+            for s in ln["spans"]:
+                if s["text"].strip():
+                    fonts_by_text[s["text"].strip()] = s["font"]
+    src_doc.close()
+    writer.close()
+
+    assert "Bold" in fonts_by_text["Bold English"] and "Italic" not in fonts_by_text["Bold English"]
+    assert "Italic" in fonts_by_text["Italic English"] and "Bold" not in fonts_by_text["Italic English"]
+    assert "BoldItalic" in fonts_by_text["BoldItalic English"]
+
+
+def test_prose_paragraph_rewraps_at_one_uniform_font_size(renderer):
+    """A justified prose paragraph with uneven per-line translations must re-wrap
+    into a single uniform font size instead of shrinking individual lines."""
+    src_doc = pymupdf.open()
+    src = src_doc.new_page(width=360, height=260)
+    # Four full-width source lines forming a single justified prose paragraph.
+    src_lines = [
+        "First line of a real wrapped prose paragraph that fills",
+        "the full width of the text column cleanly across the",
+        "entire measure of the page before wrapping down to",
+        "its final shorter line.",
+    ]
+    for i, text in enumerate(src_lines):
+        src.insert_text((36, 80 + i * 16), text, fontname="tiro", fontsize=11)
+
+    content = DocumentScanner().extract(src, 0)
+    assert len(content.lines) == 4
+    # Simulate an LLM that stuffed way too much text onto line 1 and almost nothing onto line 2.
+    content.lines[0].translated = (
+        "First line of a real wrapped prose paragraph that fills the full width of the text column cleanly"
+    )
+    content.lines[1].translated = "across"
+    content.lines[2].translated = "the entire measure of the page before wrapping down cleanly to"
+    content.lines[3].translated = "its final line."
+
+    writer = pymupdf.open()
+    renderer.render_page(writer, src, content, mirror=False)
+    sizes = {
+        round(s["size"], 1)
+        for b in writer[0].get_text("dict")["blocks"]
+        for ln in b.get("lines", [])
+        for s in ln["spans"]
+        if s["text"].strip()
+    }
+    extracted = writer[0].get_text("text")
+    src_doc.close()
+    writer.close()
+
+    assert len(sizes) == 1, f"expected uniform paragraph font size, got {sizes}"
+    assert "final line." in extracted
+    assert "First line of a real wrapped" in extracted
+
+
+def test_verse_with_ragged_right_edge_is_not_rewrapped(renderer):
+    """Short ragged-right poetry lines must stay line-by-line rather than
+    collapsing into prose."""
+    src_doc = pymupdf.open()
+    src = src_doc.new_page(width=360, height=260)
+    verse = [
+        "Short verse line one",
+        "A much longer second line of the poem here",
+        "Short third line",
+        "Fourth line here",
+    ]
+    for i, text in enumerate(verse):
+        src.insert_text((40, 80 + i * 16), text, fontname="tiro", fontsize=11)
+
+    content = DocumentScanner().extract(src, 0)
+    for ln, tr in zip(content.lines, ["Line A", "Line B longer text here", "Line C", "Line D"]):
+        ln.translated = tr
+
+    writer = pymupdf.open()
+    renderer.render_page(writer, src, content, mirror=False)
+    out_lines = [l.strip() for l in writer[0].get_text("text").splitlines() if l.strip()]
+    src_doc.close()
+    writer.close()
+
+    assert out_lines == ["Line A", "Line B longer text here", "Line C", "Line D"], out_lines

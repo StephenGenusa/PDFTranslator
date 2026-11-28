@@ -180,3 +180,33 @@ def test_two_column_paragraphs_keep_separate_blocks_and_reading_order(scanner):
         "Right col line three",
         "Full Width Footer Spanning Across Both Columns Here",
     ], texts
+
+
+def test_short_indented_justified_paragraph_is_left_aligned_not_right(scanner):
+    """A 3-line justified paragraph with a first-line indent has a crisp right
+    edge and a non-zero left pstdev; it must stay left-aligned, not right."""
+    with pymupdf.open() as doc:
+        page = _page(doc, [
+            (54, 159, 11.5, "What does this mean? It means since 1913 in US"),
+            (38, 174, 11.5, "States the constitution of this country is being"),
+            (38, 189, 11.5, "grossly violated according to which only Congress"),
+        ])
+        content = scanner.extract(page, 0)
+    assert len(content.lines) == 3
+    assert {ln.align for ln in content.lines} == {"left"}, [ln.align for ln in content.lines]
+
+
+def test_indented_paragraphs_split_into_separate_blocks(scanner):
+    """Consecutive justified paragraphs separated by a first-line indent must
+    become separate blocks so re-wrapping preserves paragraph breaks."""
+    with pymupdf.open() as doc:
+        page = _page(doc, [
+            (38, 100, 11, "First paragraph line one filling the full column"),
+            (38, 115, 11, "First paragraph line two filling the full column"),
+            (54, 130, 11, "Second paragraph starting with an indent here"),
+            (38, 145, 11, "Second paragraph line two at the left margin now"),
+        ])
+        content = scanner.extract(page, 0)
+    p1 = {ln.block_index for ln in content.lines[:2]}
+    p2 = {ln.block_index for ln in content.lines[2:]}
+    assert len(p1) == 1 and len(p2) == 1 and p1 != p2

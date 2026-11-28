@@ -14,7 +14,7 @@ from .fonts import FontBook
 from .models import PageContent
 from .render import DEFAULT_SIZE_FIDELITY, PdfRenderer
 from .scanner import DocumentScanner
-from .translate import Translator, effective_length
+from .translate import BudgetExceededError, Translator, effective_length
 
 logger = logging.getLogger(__name__)
 
@@ -183,8 +183,11 @@ class Orchestrator:
             previous = lines[-1].text if lines else previous
 
         failed: set[int] = set()
+        budget_error: list[BudgetExceededError] = []
 
         def translate(index: int) -> None:
+            if budget_error:
+                return
             content = contents[index]
             if not content.lines:
                 return
@@ -193,6 +196,11 @@ class Orchestrator:
                     [line.text for line in content.lines],
                     preceding_context=context[index],
                 )
+            except BudgetExceededError as exc:
+                if not budget_error:
+                    budget_error.append(exc)
+                    logger.error("%s", exc)
+                return
             except Exception as exc:  # noqa: BLE001 - never lose the whole run
                 # A page that cannot be translated is emitted as the original,
                 # exactly as before translation moved out of the render loop.
@@ -212,6 +220,12 @@ class Orchestrator:
         else:
             for index in tqdm(indices, desc="Translating"):
                 translate(index)
+                if budget_error:
+                    break
+
+        if budget_error:
+            self._log_stats()
+            raise budget_error[0]
 
         # Rendering stays strictly in source order.
         for index in tqdm(indices, desc="Rendering"):
