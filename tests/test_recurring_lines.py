@@ -136,3 +136,43 @@ def test_a_wildly_mismatched_translation_is_not_adopted(tmp_path):
     # nothing blew up and the body is still right
     for i, page in enumerate(_texts(out)):
         assert f"translated: Body text of page {i + 1}" in page
+
+
+def test_cjk_recurring_header_is_canonicalized_despite_latin_char_expansion(tmp_path):
+    """A CJK running head expands ~3x in raw character count when translated to
+    English and must still be adopted as canonical across pages."""
+    cjk_head = "人工智能发展白皮书"
+
+    class CjkVarying(Translator):
+        def __init__(self, **kw):
+            super().__init__(**kw)
+            self.n = 0
+
+        def translate_page(self, lines, preceding_context=None):
+            self.n += 1
+            return [
+                f"Artificial Intelligence White Paper v{self.n}" if ln == cjk_head else f"body {self.n}"
+                for ln in lines
+            ]
+
+    src = tmp_path / "cjk.pdf"
+    with pymupdf.open() as doc:
+        for i in range(4):
+            page = doc.new_page(width=400, height=600)
+            page.insert_font(fontname="cjk", fontbuffer=pymupdf.Font("cjk").buffer)
+            page.insert_text((40, 60), cjk_head, fontname="cjk", fontsize=9)
+            page.insert_text((40, 200), f"Body line {i + 1} here", fontsize=11)
+        doc.save(src)
+
+    out = tmp_path / "out.pdf"
+    t = CjkVarying(model="fake/x", target_lang="English", cache_dir=str(tmp_path / "cache"))
+    try:
+        Orchestrator(t, mirror=False).run(src, out, "all")
+    finally:
+        t.close()
+    variants = {
+        v for page in _texts(out)
+        for v in ("v1", "v2", "v3", "v4")
+        if v in page
+    }
+    assert len(variants) == 1, f"CJK header rendered inconsistently as {variants}"

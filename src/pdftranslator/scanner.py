@@ -72,12 +72,15 @@ class DocumentScanner:
         lines = self._merge_baseline_fragments(lines)
 
         text_left, text_right = self._text_column(lines, width)
-        blocks = self._group_blocks(lines)
+        blocks = self._order_blocks(self._group_blocks(lines))
+        ordered_lines: list[Line] = []
         for index, block in enumerate(blocks):
             align = self._block_alignment(block, text_left, text_right)
             for line in block:
                 line.block_index = index
                 line.align = align
+                ordered_lines.append(line)
+        lines = ordered_lines
 
         return PageContent(
             page_index=page_index,
@@ -168,24 +171,40 @@ class DocumentScanner:
     def _merge_baseline_fragments(self, lines: list[Line]) -> list[Line]:
         """Merge line fragments that share a baseline into single visual lines.
 
-        Fragments are grouped when their baselines are within ``_BASELINE_TOL``
-        and they are horizontally adjacent (no column-sized gap between them), so
-        genuine multi-column layouts are not collapsed into one line.
+        Fragments are first bucketed into vertical baseline bands within
+        ``_BASELINE_TOL``, then sorted strictly left-to-right within each band
+        before testing horizontal gaps. Sorting by ``left_x`` per band prevents
+        sub-point Y jitter in multi-column or OCR pages from placing a right-
+        column fragment before a left-column one (which produced a negative gap
+        and merged unrelated columns).
         """
         if len(lines) <= 1:
             return lines
 
-        lines.sort(key=lambda ln: (ln.baseline_y, ln.left_x))
-        groups: list[list[Line]] = [[lines[0]]]
-        for ln in lines[1:]:
-            row = groups[-1]
-            same_baseline = abs(ln.baseline_y - row[0].baseline_y) <= _BASELINE_TOL
-            gap = ln.left_x - row[-1].right_x
-            max_gap = 3.0 * max(ln.size, row[-1].size)  # column gaps are larger
-            if same_baseline and gap <= max_gap:
-                row.append(ln)
+        by_y = sorted(lines, key=lambda ln: (ln.baseline_y, ln.left_x))
+        bands: list[list[Line]] = [[by_y[0]]]
+        for ln in by_y[1:]:
+            if abs(ln.baseline_y - bands[-1][0].baseline_y) <= _BASELINE_TOL:
+                bands[-1].append(ln)
             else:
-                groups.append([ln])
+                bands.append([ln])
+
+        groups: list[list[Line]] = []
+        for band in bands:
+            band.sort(key=lambda ln: (ln.left_x, ln.right_x))
+            row = [band[0]]
+            row_right = band[0].right_x
+            for ln in band[1:]:
+                gap = ln.left_x - row_right
+                max_gap = 3.0 * max(ln.size, row[-1].size)  # column gaps are larger
+                if gap <= max_gap:
+                    row.append(ln)
+                    row_right = max(row_right, ln.right_x)
+                else:
+                    groups.append(row)
+                    row = [ln]
+                    row_right = ln.right_x
+            groups.append(row)
 
         merged = [self._merge_group(g) for g in groups]
         merged.sort(key=lambda ln: (ln.baseline_y, ln.left_x))
@@ -223,25 +242,118 @@ class DocumentScanner:
     # ----------------------------------------------------------------- blocks
     @staticmethod
     def _group_blocks(lines: list[Line]) -> list[list[Line]]:
-        """Group lines into paragraphs by geometry alone."""
+        """Group lines into paragraphs by geometry alone.
+
+        Matches each line against the nearest horizontally overlapping open
+        block (not just the single most recent line globally), so multi-column
+        paragraphs stay intact rather than fracturing into one-line blocks.
+        """
         if not lines:
             return []
         ordered = sorted(lines, key=lambda ln: (ln.baseline_y, ln.left_x))
         blocks: list[list[Line]] = [[ordered[0]]]
         for line in ordered[1:]:
-            previous = blocks[-1][-1]
-            gap = line.baseline_y - previous.baseline_y
-            same_size = abs(line.size - previous.size) < _BLOCK_SIZE_TOL
-            close = 0 < gap <= _BLOCK_GAP_FACTOR * max(line.size, previous.size)
-            overlaps = (
-                min(line.right_x, previous.right_x)
-                - max(line.left_x, previous.left_x)
-            ) > 0
-            if same_size and close and overlaps:
-                blocks[-1].append(line)
+            best_block: list[Line] | None = None
+            best_key: tuple[float, float] | None = None
+            for block in reversed(blocks):
+                previous = block[-1]
+                gap = line.baseline_y - previous.baseline_y
+                if gap <= 0:
+                    continue
+                if abs(line.size - previous.size) >= _BLOCK_SIZE_TOL:
+                    continue
+                if gap > _BLOCK_GAP_FACTOR * max(line.size, previous.size):
+                    continue
+                overlap = (
+                    min(line.right_x, previous.right_x)
+                    - max(line.left_x, previous.left_x)
+                )
+                if overlap <= 0:
+                    continue
+                key = (gap, -overlap)
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_block = block
+            if best_block is not None:
+                best_block.append(line)
             else:
                 blocks.append([line])
         return blocks
+
+    @staticmethod
+    def _order_blocks(blocks: list[list[Line]]) -> list[list[Line]]:
+        """Order blocks in natural reading order (top-to-bottom within columns,
+        left-to-right across vertically overlapping columns).
+
+        On single-column pages, where blocks do not overlap vertically, this
+        reduces identically to top-to-bottom order.
+        """
+        n = len(blocks)
+        if n <= 1:
+            return blocks
+
+        # Precompute block extents: (x0, y0, x1, y1, first_baseline_y, first_left_x)
+        extents = [
+            (
+                min(ln.left_x for ln in b),
+                min(ln.bbox[1] for ln in b),
+                max(ln.right_x for ln in b),
+                max(ln.bbox[3] for ln in b),
+                b[0].baseline_y,
+                b[0].left_x,
+            )
+            for b in blocks
+        ]
+
+        # Build a precedence DAG:
+        # - Horizontally overlapping blocks are ordered top-to-bottom.
+        # - Vertically overlapping, horizontally disjoint blocks are ordered left-to-right.
+        adj: list[list[int]] = [[] for _ in range(n)]
+        indeg = [0] * n
+        for i in range(n):
+            xi0, yi0, xi1, yi1, bi_y, bi_x = extents[i]
+            for j in range(i + 1, n):
+                xj0, yj0, xj1, yj1, bj_y, bj_x = extents[j]
+                h_overlap = min(xi1, xj1) > max(xi0, xj0)
+                v_overlap = min(yi1, yj1) > max(yi0, yj0)
+                if h_overlap:
+                    if (bi_y, bi_x) <= (bj_y, bj_x):
+                        adj[i].append(j)
+                        indeg[j] += 1
+                    else:
+                        adj[j].append(i)
+                        indeg[i] += 1
+                elif v_overlap:
+                    if xi0 <= xj0:
+                        adj[i].append(j)
+                        indeg[j] += 1
+                    else:
+                        adj[j].append(i)
+                        indeg[i] += 1
+
+        import heapq
+
+        ready = [(extents[i][4], extents[i][5], i) for i in range(n) if indeg[i] == 0]
+        heapq.heapify(ready)
+        result_idx: list[int] = []
+        while ready:
+            _, _, u = heapq.heappop(ready)
+            result_idx.append(u)
+            for v in adj[u]:
+                indeg[v] -= 1
+                if indeg[v] == 0:
+                    heapq.heappush(ready, (extents[v][4], extents[v][5], v))
+
+        if len(result_idx) < n:
+            # Break any pathological geometric cycle deterministically by (y, x).
+            seen = set(result_idx)
+            rest = sorted(
+                (i for i in range(n) if i not in seen),
+                key=lambda i: (extents[i][4], extents[i][5]),
+            )
+            result_idx.extend(rest)
+
+        return [blocks[i] for i in result_idx]
 
     def _block_alignment(
         self, block: list[Line], text_left: float, text_right: float

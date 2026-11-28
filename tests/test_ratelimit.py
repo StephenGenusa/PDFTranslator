@@ -54,6 +54,47 @@ def test_an_absurd_value_is_capped():
     assert capped is not None and capped <= 300
 
 
+def test_go_duration_reset_headers_are_parsed():
+    """OpenAI and Groq send reset delays like '250ms', '1s', '1m30s'."""
+    assert retry_after_seconds(
+        _error({"x-ratelimit-reset-requests": "250ms"})
+    ) == pytest.approx(0.25)
+    assert retry_after_seconds(
+        _error({"x-ratelimit-reset-tokens": "1m30s"})
+    ) == pytest.approx(90.0)
+
+
+def test_unix_timestamp_reset_headers_are_converted_to_relative_seconds():
+    """Epoch timestamps (seconds or ms, e.g. OpenRouter) must not be treated as durations."""
+    future_sec = str(int(time.time()) + 15)
+    delay_sec = retry_after_seconds(_error({"x-ratelimit-reset": future_sec}))
+    assert delay_sec is not None and 5 <= delay_sec <= 20, delay_sec
+
+    future_ms = str(int((time.time() + 12) * 1000))
+    delay_ms = retry_after_seconds(_error({"x-ratelimit-reset": future_ms}))
+    assert delay_ms is not None and 5 <= delay_ms <= 20, delay_ms
+
+
+def test_missing_header_uses_modest_exponential_backoff_not_max_cap():
+    """A 429 with no Retry-After header must not immediately stall for 5 minutes."""
+    gate = RateLimitGate(max_concurrency=2)
+    before = time.monotonic()
+    gate.penalise(None)
+    first_wait = gate._paused_until - before
+    assert 1.0 <= first_wait <= 5.0, first_wait
+
+    before2 = time.monotonic()
+    gate.penalise(None)
+    second_wait = gate._paused_until - before2
+    assert second_wait > first_wait and second_wait <= 10.0, (first_wait, second_wait)
+
+    gate.record_success()
+    before3 = time.monotonic()
+    gate.penalise(None)
+    reset_wait = gate._paused_until - before3
+    assert reset_wait <= 5.0, reset_wait
+
+
 # --------------------------------------------------------------- the gate
 def test_a_pause_holds_every_worker(monkeypatch):
     """Breaks if a 429 only slows the thread that received it."""

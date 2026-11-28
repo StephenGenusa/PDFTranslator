@@ -14,7 +14,7 @@ from .fonts import FontBook
 from .models import PageContent
 from .render import DEFAULT_SIZE_FIDELITY, PdfRenderer
 from .scanner import DocumentScanner
-from .translate import Translator
+from .translate import Translator, effective_length
 
 logger = logging.getLogger(__name__)
 
@@ -168,15 +168,13 @@ class Orchestrator:
         indices = resolve_page_spec(page_range, doc.page_count)
         logger.info("Processing %d page(s)", len(indices))
 
-        recurring = self._survey(doc, indices)
-        canonical: dict[str, str] = {}
-
-        # Extract every page first, so each page's preceding context is fixed
-        # before translation starts. Threading that context through a running
-        # loop would make the result depend on the order threads happened to
-        # finish; taken from the source it is the same at any concurrency.
+        # Extract every page once up front so both the survey and cross-page
+        # context share the same scan without parsing the PDF twice.
         contents = {index: self._scanner.extract(doc[index], index)
                     for index in indices}
+        recurring = self._survey(contents, indices)
+        canonical: dict[str, str] = {}
+
         context = {}
         previous: str | None = None
         for index in indices:
@@ -239,13 +237,19 @@ class Orchestrator:
                 self._discard_pages_after(writer, pages_before)
                 self._untranslated_page(writer, source_page)
 
+        try:
+            writer.subset_fonts()
+        except Exception as exc:  # noqa: BLE001 - subsetting is an optimisation
+            logger.debug("Font subsetting skipped: %s", exc)
         writer.save(output_path, garbage=4, deflate=True)
         logger.info("Saved %s", output_path)
         self._log_stats()
         return True
 
-    def _survey(self, doc: pymupdf.Document, indices: list[int]) -> set[str]:
-        """One pass over the pages: report cache coverage, find running lines.
+    def _survey(
+        self, contents: dict[int, PageContent], indices: list[int]
+    ) -> set[str]:
+        """One pass over the extracted pages: report cache coverage, find running lines.
 
         Coverage goes through the translator's own lookup so it cannot drift
         from what the run will actually find.
@@ -254,13 +258,14 @@ class Orchestrator:
         already = 0
         pending_tokens = 0
         suspect: list[int] = []
+        ignore_cache = getattr(self._translator, "ignore_cache", False)
         for index in indices:
-            content = self._scanner.extract(doc[index], index)
+            content = contents[index]
             counts.update({line.text for line in content.lines})
             if not content.lines:
                 continue
             texts = [line.text for line in content.lines]
-            if self._translator.has_cached(texts):
+            if not ignore_cache and self._translator.has_cached(texts):
                 already += 1
                 if self._translator.cached_looks_misaligned(texts):
                     suspect.append(index + 1)
@@ -307,9 +312,9 @@ class Orchestrator:
             if settled is not None:
                 line.translated = settled
                 continue
-            source_length = len(line.text.strip())
+            source_length = effective_length(line.text)
             ratio = (
-                len(line.translated.strip()) / source_length
+                effective_length(line.translated) / source_length
                 if source_length else 1.0
             )
             if _CANONICAL_MIN_RATIO <= ratio <= _CANONICAL_MAX_RATIO:

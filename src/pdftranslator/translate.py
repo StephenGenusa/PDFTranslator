@@ -573,6 +573,29 @@ _ALIGN_MIN_ODD_LINES = 2
 _ALIGN_ODD_SHARE = 0.10
 
 
+def effective_length(text: str) -> float:
+    """Information-density-adjusted length for cross-script ratio checks.
+
+    Latin, Cyrillic, and Greek characters count as 1.0 (preserving exact
+    character length on those scripts). CJK/Kana/Hangul characters carry roughly
+    3 Latin characters of text, so weighting them prevents CJK <-> Latin
+    translations from tripping length-ratio guards.
+    """
+    total = 0.0
+    for ch in text.strip():
+        cp = ord(ch)
+        if (
+            0x3040 <= cp <= 0x30FF  # Hiragana & Katakana
+            or 0x3400 <= cp <= 0x4DBF  # CJK Extension A
+            or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
+            or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
+        ):
+            total += 3.0
+        else:
+            total += 1.0
+    return total
+
+
 def _misaligned(lines: list[str], values: list[str | None]) -> bool:
     """Do the values look like they landed under the wrong keys?
 
@@ -581,11 +604,13 @@ def _misaligned(lines: list[str], values: list[str | None]) -> bool:
     """
     seen: dict[str, str] = {}
     for source, value in zip(lines, values):
-        if value is None or len(value.strip()) <= _ALIGN_MIN_CHARS:
+        if value is None or effective_length(value) <= _ALIGN_MIN_CHARS:
             continue
+        norm_src = _normalise(source)
+        norm_val = _normalise(value)
         # the same translation for two *different* source lines
-        previous = seen.setdefault(value.strip(), source)
-        if previous != source:
+        previous = seen.setdefault(norm_val, norm_src)
+        if previous != norm_src:
             return True
     # A single odd line is plausible -- a name, a number, an aside. A shifted
     # batch throws several lines out at once, so require more than one before
@@ -594,11 +619,11 @@ def _misaligned(lines: list[str], values: list[str | None]) -> bool:
     for source, value in zip(lines, values):
         if value is None:
             continue
-        length = len(source.strip())
+        length = effective_length(source)
         if length < _ALIGN_MIN_CHARS:
             continue
         checked += 1
-        ratio = len(value.strip()) / length
+        ratio = effective_length(value) / length
         if not _ALIGN_MIN_RATIO <= ratio <= _ALIGN_MAX_RATIO:
             odd += 1
     return odd >= _ALIGN_MIN_ODD_LINES and odd >= checked * _ALIGN_ODD_SHARE

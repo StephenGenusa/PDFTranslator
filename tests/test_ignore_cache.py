@@ -101,3 +101,50 @@ def test_without_the_flag_a_cached_page_is_not_retranslated(book, tmp_path, prov
     _seed(book, cache, 0, ["STALE ONE"])
     _run(book, tmp_path, cache, "-p", "1")
     assert provider == [], "cached page should not have hit the API"
+
+
+def test_ignore_cache_survey_does_not_report_pages_as_already_cached(
+    book, tmp_path, provider, caplog
+):
+    """Survey output must reflect that --ignore-cache will re-translate pages."""
+    from pdftranslator.orchestrator import Orchestrator
+
+    cache = tmp_path / "cache"
+    _seed(book, cache, 0, ["STALE ONE"])
+    t = Translator(
+        model="openrouter/google/gemini-2.5-flash-lite",
+        target_lang="English",
+        cache_dir=str(cache),
+        ignore_cache=True,
+    )
+    try:
+        with caplog.at_level("INFO", logger="pdftranslator.orchestrator"):
+            Orchestrator(t, mirror=False).run(book, tmp_path / "out.pdf", "1")
+    finally:
+        t.close()
+    assert any("0 of 1 page(s) already translated; 1 to translate" in r.message for r in caplog.records)
+
+
+def test_orchestrator_extracts_each_page_only_once(book, tmp_path, provider, monkeypatch):
+    """_survey and _run must share one DocumentScanner.extract() pass per page."""
+    from pdftranslator.orchestrator import Orchestrator
+
+    calls = 0
+    orig_extract = DocumentScanner.extract
+
+    def counting_extract(self, page, page_index):
+        nonlocal calls
+        calls += 1
+        return orig_extract(self, page, page_index)
+
+    monkeypatch.setattr(DocumentScanner, "extract", counting_extract)
+    t = Translator(
+        model="openrouter/google/gemini-2.5-flash-lite",
+        target_lang="English",
+        cache_dir=str(tmp_path / "cache"),
+    )
+    try:
+        Orchestrator(t, mirror=False).run(book, tmp_path / "out.pdf", "all")
+    finally:
+        t.close()
+    assert calls == 3, f"expected 3 extract calls (1 per page), got {calls}"

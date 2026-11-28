@@ -25,7 +25,7 @@ import logging
 
 import pymupdf
 
-from .fonts import FontBook
+from .fonts import CJK, FontBook
 from .models import BBox, Line, PageContent
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ DEFAULT_SIZE_FIDELITY = 0.55
 _CONDENSE_SOFT = 0.92
 _CONDENSE_HARD = 0.80
 _MARGIN_BORROW = 12.0  # points of outer margin a line may run into
+_NEIGHBOR_GUTTER = 4.0  # minimum gap kept from an adjacent column/block
 _SIZE_FLOOR = 0.75     # a block never shrinks below this fraction of source size
 _LINE_FLOOR = 0.60     # a single overlong line may go this far
 _MASK_PAD_X = 1.5  # points; cover OCR boxes that sit just inside the inked glyphs
@@ -74,7 +75,6 @@ class PdfRenderer:
         offset_x = w if mirror else 0.0
 
         page = writer.new_page(width=target_w, height=h)
-        self._fonts.register(page)
 
         # Base layer: the original page. In side-by-side mode it appears on both
         # halves (left stays pristine; right gets the overlay).
@@ -87,16 +87,42 @@ class PdfRenderer:
             return
 
         sampler = _BackgroundSampler(source_page)
+        image_rects = [pymupdf.Rect(info["bbox"]) for info in source_page.get_image_info()]
+        has_invisible_text = any(t.get("type") == 3 for t in source_page.get_texttrace())
 
-        # Resolve every line first, then draw all masks, then all text — so a
-        # lower line's mask can never clip the line drawn above it.
+        blocks = self._blocks(content)
+        # Resolve every line first, then strip original source text via redaction,
+        # paint opaque masks only where rasterized ink sits beneath the line, and
+        # finally stamp all translated text.
         ops = [
             op
-            for block in self._blocks(content)
-            for op in self._plan_block(block, content, sampler, offset_x)
+            for block in blocks
+            for op in self._plan_block(
+                block,
+                content,
+                sampler,
+                offset_x,
+                all_blocks=blocks,
+                image_rects=image_rects,
+                has_invisible_text=has_invisible_text,
+            )
         ]
+
+        if ops:
+            for op in ops:
+                page.add_redact_annot(op.text_rect, fill=None)
+            page.apply_redactions(
+                images=pymupdf.PDF_REDACT_IMAGE_NONE,
+                graphics=pymupdf.PDF_REDACT_LINE_ART_NONE,
+            )
+
         for op in ops:
-            page.draw_rect(op.mask, color=op.bg, fill=op.bg, width=0)
+            if op.needs_opaque_mask:
+                page.draw_rect(op.mask, color=op.bg, fill=op.bg, width=0)
+
+        # Register fonts after apply_redactions so MuPDF resource cleanup cannot
+        # prune unreferenced font entries before text is stamped.
+        self._fonts.register(page, include_cjk=any(op.fontname == CJK for op in ops))
         for op in ops:
             self._draw(page, op)
 
@@ -108,32 +134,91 @@ class PdfRenderer:
             grouped.setdefault(line.block_index, []).append(line)
         return [grouped[key] for key in sorted(grouped)]
 
-    def _block_extent(self, block: list[Line], content: PageContent) -> tuple[float, float, float]:
+    @staticmethod
+    def _horizontal_bounds(
+        block: list[Line],
+        content: PageContent,
+        all_blocks: list[list[Line]] | None = None,
+    ) -> tuple[float, float]:
+        """(left_bound, right_bound) available to ``block`` without colliding
+        with horizontally adjacent blocks sharing its vertical band."""
+        left = min(line.left_x for line in block)
+        right = max(line.right_x for line in block)
+        left_bound = 0.0
+        right_bound = content.width
+        if not all_blocks:
+            return left_bound, right_bound
+
+        by0 = min(line.bbox[1] for line in block)
+        by1 = max(line.bbox[3] for line in block)
+        for other in all_blocks:
+            if other is block or not other:
+                continue
+            oy0 = min(line.bbox[1] for line in other)
+            oy1 = max(line.bbox[3] for line in other)
+            if min(by1, oy1) <= max(by0, oy0):
+                continue
+            oleft = min(line.left_x for line in other)
+            oright = max(line.right_x for line in other)
+            if oleft >= right - 1.0:
+                right_bound = min(right_bound, max(right, oleft - _NEIGHBOR_GUTTER))
+            elif oright <= left + 1.0:
+                left_bound = max(left_bound, min(left, oright + _NEIGHBOR_GUTTER))
+        return left_bound, right_bound
+
+    def _block_extent(
+        self,
+        block: list[Line],
+        content: PageContent,
+        all_blocks: list[list[Line]] | None = None,
+    ) -> tuple[float, float, float]:
         """(left, right, limit) for a block -- limit includes borrowed margin."""
         left = min(line.left_x for line in block)
         right = max(line.right_x for line in block)
-        room = min(_MARGIN_BORROW, max(0.0, content.width - right))
+        _left_bound, right_bound = self._horizontal_bounds(block, content, all_blocks)
+        room = min(_MARGIN_BORROW, max(0.0, right_bound - right))
         return left, right, right + room
 
-    def _width_needs(self, block: list[Line], content: PageContent) -> list[float]:
+    def _width_needs(
+        self,
+        block: list[Line],
+        content: PageContent,
+        all_blocks: list[list[Line]] | None = None,
+    ) -> list[float]:
         """Per line: the fraction of its natural width that has to fit."""
-        left, _right, limit = self._block_extent(block, content)
+        left, right, limit = self._block_extent(block, content, all_blocks)
+        left_bound, _right_bound = self._horizontal_bounds(block, content, all_blocks)
+        right_room = max(0.0, limit - right)
+        left_room = min(_MARGIN_BORROW, max(0.0, left - left_bound))
         needs = []
         for line in block:
             text = self._text_of(line)
             natural = self._fonts.measure(text, line.size, line.serif)
-            available = (limit - line.left_x) if line.align == "left" else (limit - left)
+            if line.align == "left":
+                available = limit - line.left_x
+            elif line.align == "right":
+                available = (right - left) + left_room
+            else:  # center: expand symmetrically within available clearance
+                sym_room = min(left_room, right_room)
+                available = (right - left) + sym_room
             needs.append(min(1.0, available / natural) if natural > 0 else 1.0)
         return needs
 
-    def _block_scale(self, block: list[Line], content: PageContent) -> float:
-        """One font scale for the block, from the size-fidelity quantile."""
-        needs = self._width_needs(block, content)
+    def _scale_from_needs(self, needs: list[float]) -> float:
         if not needs:
             return 1.0
         ordered = sorted(needs)
         index = max(0, min(len(ordered) - 1, int(self.size_fidelity * len(ordered))))
         return max(_SIZE_FLOOR, min(1.0, ordered[index] / _CONDENSE_SOFT))
+
+    def _block_scale(
+        self,
+        block: list[Line],
+        content: PageContent,
+        all_blocks: list[list[Line]] | None = None,
+    ) -> float:
+        """One font scale for the block, from the size-fidelity quantile."""
+        return self._scale_from_needs(self._width_needs(block, content, all_blocks))
 
     @staticmethod
     def _text_of(line: Line) -> str:
@@ -146,10 +231,15 @@ class PdfRenderer:
         content: PageContent,
         sampler: "_BackgroundSampler",
         offset_x: float,
+        *,
+        all_blocks: list[list[Line]] | None = None,
+        image_rects: list[pymupdf.Rect] | None = None,
+        has_invisible_text: bool = False,
     ) -> list["_LineOp"]:
-        left, right, _limit = self._block_extent(block, content)
-        scale = self._block_scale(block, content)
-        needs = self._width_needs(block, content)
+        left, right, _limit = self._block_extent(block, content, all_blocks)
+        left_bound, right_bound = self._horizontal_bounds(block, content, all_blocks)
+        needs = self._width_needs(block, content, all_blocks)
+        scale = self._scale_from_needs(needs)
         ops: list[_LineOp] = []
 
         for line, need in zip(block, needs):
@@ -164,15 +254,26 @@ class PdfRenderer:
                 condense = _CONDENSE_HARD
                 line_scale = max(_LINE_FLOOR, need / _CONDENSE_HARD)
 
+            fontname = self._fonts.face_for(text, line.serif)
             fontsize = max(MIN_FONT_SIZE, line.size * line_scale)
             width = self._fonts.measure(text, fontsize, line.serif) * condense
 
             bg = sampler.sample(line.bbox)
+            src_rect = pymupdf.Rect(line.bbox)
+            text_rect = pymupdf.Rect(
+                line.bbox[0] + offset_x,
+                line.bbox[1],
+                line.bbox[2] + offset_x,
+                line.bbox[3],
+            )
             mask = pymupdf.Rect(
                 line.bbox[0] - _MASK_PAD_X + offset_x,
                 line.bbox[1] - _MASK_PAD_Y,
                 line.bbox[2] + _MASK_PAD_X + offset_x,
                 line.bbox[3] + _MASK_PAD_Y,
+            )
+            needs_opaque_mask = has_invisible_text or any(
+                img.intersects(src_rect) for img in (image_rects or ())
             )
 
             if line.align == "right":
@@ -182,17 +283,18 @@ class PdfRenderer:
             else:
                 start_x = line.left_x + offset_x
 
-            # Never start before this half of the sheet -- that is what used to
-            # draw a translation across the pristine original. The start is not
-            # pulled leftward to make a line fit: a line keeps its source line's
-            # x, so it stays aligned with the rest of its block.
-            start_x = max(start_x, offset_x + 1.0)
+            # Never start before this half of the sheet (or an adjacent left
+            # column) -- that is what used to draw a translation across the
+            # pristine original.
+            min_x = offset_x + max(1.0, left_bound)
+            start_x = max(start_x, min_x)
 
-            # Staying on the page outranks the readability floor: an extreme
-            # line shrinks past it rather than running off the sheet.
-            page_right = offset_x + content.width
-            if start_x + width > page_right - 1.0:
-                room = max(1.0, page_right - 1.0 - start_x)
+            # Staying within the sheet (and clear of any adjacent right column)
+            # outranks the readability floor: an extreme line shrinks past it
+            # rather than running off the sheet or across another column.
+            max_right = offset_x + min(content.width - 1.0, right_bound)
+            if start_x + width > max_right:
+                room = max(1.0, max_right - start_x)
                 shrink = room / width
                 fontsize = max(MIN_FONT_SIZE, fontsize * shrink)
                 width = self._fonts.measure(text, fontsize, line.serif) * condense
@@ -202,27 +304,47 @@ class PdfRenderer:
                 point=pymupdf.Point(start_x, line.baseline_y),
                 fontsize=fontsize,
                 serif=line.serif,
+                fontname=fontname,
                 color=self._text_color(bg, line.color),
+                text_rect=text_rect,
                 mask=mask,
+                needs_opaque_mask=needs_opaque_mask,
                 bg=bg,
                 condense=condense,
             ))
         return ops
 
     def _draw(self, page: pymupdf.Page, op: "_LineOp") -> None:
+        self._fonts.warn_missing_glyphs(op.text, op.fontname)
+        morph = (
+            (op.point, pymupdf.Matrix(op.condense, 1.0))
+            if op.condense < 0.999 else None
+        )
         try:
             page.insert_text(
                 op.point,
                 op.text,
-                fontname=self._fonts.name_for(op.serif),
+                fontname=op.fontname,
                 fontsize=op.fontsize,
                 color=op.color,
                 # Width-only transform: the glyphs narrow, their height does not.
-                morph=(op.point, pymupdf.Matrix(op.condense, 1.0))
-                if op.condense < 0.999 else None,
+                morph=morph,
             )
+            return
         except Exception as exc:  # noqa: BLE001
-            logger.debug("insert_text failed (%s)", exc)
+            if morph is not None:
+                try:
+                    page.insert_text(
+                        op.point,
+                        op.text,
+                        fontname=op.fontname,
+                        fontsize=op.fontsize,
+                        color=op.color,
+                    )
+                    return
+                except Exception:  # noqa: BLE001
+                    pass
+            logger.warning("insert_text failed for %r: %s", op.text[:40], exc)
 
     # ------------------------------------------------------------------ colour
     @staticmethod
@@ -235,19 +357,37 @@ class PdfRenderer:
 
 
 class _LineOp:
-    """A resolved draw operation: where to mask and what text to stamp."""
+    """A resolved draw operation: where to redact/mask and what text to stamp."""
 
-    __slots__ = ("text", "point", "fontsize", "serif", "color", "mask", "bg",
-                 "condense")
+    __slots__ = (
+        "text", "point", "fontsize", "serif", "fontname", "color",
+        "text_rect", "mask", "needs_opaque_mask", "bg", "condense",
+    )
 
-    def __init__(self, *, text, point, fontsize, serif, color, mask, bg,
-                 condense=1.0) -> None:
+    def __init__(
+        self,
+        *,
+        text,
+        point,
+        fontsize,
+        serif,
+        fontname,
+        color,
+        text_rect,
+        mask,
+        needs_opaque_mask,
+        bg,
+        condense=1.0,
+    ) -> None:
         self.text = text
         self.point = point
         self.fontsize = fontsize
         self.serif = serif
+        self.fontname = fontname
         self.color = color
+        self.text_rect = text_rect
         self.mask = mask
+        self.needs_opaque_mask = needs_opaque_mask
         self.bg = bg
         self.condense = condense
 

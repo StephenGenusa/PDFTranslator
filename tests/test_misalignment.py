@@ -98,3 +98,32 @@ def test_a_healthy_cached_page_is_not_reported(scripted):
 def test_an_uncached_page_is_not_reported(scripted):
     t = scripted([])
     assert t.cached_looks_misaligned(["Nera cache", "Antra eilute"]) is False
+
+
+def test_cjk_to_english_expansion_is_not_falsely_flagged_as_misaligned(scripted):
+    """Chinese/Japanese text routinely expands 4x-6x in raw character count when
+    translated into English and must not trigger retry storms."""
+    cjk = [
+        "人工智能技术的发展与应用现状分析报告",
+        "深度学习算法在自然语言处理中的核心突破",
+        "全球人工智能产业规模持续保持高速增长态势",
+    ]
+    reply = (
+        '{"0": "Analysis Report on the Current Status of Artificial Intelligence '
+        'Technology Development and Application", '
+        '"1": "Core Breakthroughs of Deep Learning Algorithms in Natural Language Processing", '
+        '"2": "The Global Artificial Intelligence Industry Scale Continues to Maintain '
+        'Rapid Growth Momentum", "3": "s"}'
+    )
+    t = scripted([reply], max_attempts=3)
+    out = t.translate_page(cjk)
+    assert len(out) == 3
+    assert t.stats["misaligned"] == 0
+    assert t.stats["api_calls"] == 1
+
+
+def test_whitespace_only_source_difference_with_same_translation_is_not_flagged(scripted):
+    lines = ["First  repeated   heading", "First repeated heading"]
+    t = scripted(['{"0": "First repeated heading", "1": "First repeated heading", "2": "s"}'])
+    t.translate_page(lines)
+    assert t.stats["misaligned"] == 0
